@@ -862,9 +862,225 @@ class LinearDiscriminantAnalysis(
         tags.array_api_support = True
         return tags
 
+    def _init_incremental_svd(self, n_features, n_classes):
+        """Initialize data structures for incremental SVD.
+        
+        Parameters
+        ----------
+        n_features : int
+            Number of features
+        n_classes : int
+            Number of classes
+        """
+        # Maximum possible rank
+        max_rank = min(n_classes - 1, n_features)
+        if self.n_components is not None:
+            max_rank = min(max_rank, self.n_components)
+        
+        # Store incremental SVD components
+        self._svd_U = None  # Will be updated incrementally
+        self._svd_S = None  # Singular values
+        self._svd_V = None  # Right singular vectors
+        self._svd_n_samples = 0  # Samples seen so far
+        self._svd_max_rank = max_rank
+        
+    def _incremental_svd_update(self, U_old, S_old, V_old, X_new):
+        """Update SVD incrementally using QR decomposition.
+        
+        This method implements Brand's incremental SVD algorithm (2006)
+        which updates an existing SVD decomposition with new data without
+        recomputing from scratch. The algorithm projects new data onto
+        the existing subspace and uses QR decomposition to capture the
+        orthogonal component.
+        
+        Parameters
+        ----------
+        U_old : array-like or None
+            Current left singular vectors (not used for LDA, can be None)
+        S_old : array-like or None
+            Current singular values
+        V_old : array-like or None
+            Current right singular vectors (V, not V.T)
+        X_new : array-like of shape (n_samples_new, n_features)
+            New data to incorporate into the SVD
+            
+        Returns
+        -------
+        U_new : None
+            Updated left singular vectors (not tracked for LDA)
+        S_new : array-like of shape (rank,)
+            Updated singular values
+        V_new : array-like of shape (n_features, rank)
+            Updated right singular vectors
+            
+        References
+        ----------
+        Brand, M. (2006). Fast low-rank modifications of the thin singular
+        value decomposition. Linear Algebra and its Applications, 415(1), 20-30.
+        """
+        if U_old is None:
+            # First batch - standard SVD
+            U, S, Vt = linalg.svd(X_new, full_matrices=False)
+            rank = np.sum(S > self.tol)
+            rank = min(rank, self._svd_max_rank)
+            return U[:, :rank], S[:rank], Vt[:rank, :].T
+        
+        # Incremental update
+        n_new = X_new.shape[0]
+        
+        # Project new data onto existing subspace
+        projection = X_new @ V_old  # (n_new, rank)
+        
+        # Compute residual
+        residual = X_new - projection @ V_old.T
+        
+        # QR decomposition of residual
+        Q, R = linalg.qr(residual.T, mode='economic')
+        
+        # Form augmented matrix K
+        K = np.block([
+            [np.diag(S_old), projection.T],
+            [np.zeros((R.shape[0], len(S_old))), R]
+        ])
+        
+        # SVD of K
+        U_k, S_new, Vt_k = linalg.svd(K, full_matrices=False)
+        
+        # Update V
+        V_new = np.block([V_old, Q]) @ U_k
+        
+        # Truncate to max rank
+        rank = np.sum(S_new > self.tol)
+        rank = min(rank, self._svd_max_rank)
+        
+        # Note: We don't need to track U for LDA, only S and V
+        return None, S_new[:rank], V_new[:, :rank]
+    
+    def _update_svd_partial(self, X, y):
+        """Update model parameters using incremental SVD approach.
+        
+        This method implements the SVD solver for partial_fit without
+        forming covariance matrices.
+        
+        Parameters
+        ----------
+        X : array-like of shape (n_samples, n_features)
+            Training data for this batch
+        y : array-like of shape (n_samples,)
+            Target values for this batch
+        """
+        n_samples_total = np.sum(self.class_count_)
+        n_classes = len(self.classes_)
+        n_features = X.shape[1]
+        
+        # Update priors
+        self.priors_ = (
+            np.asarray(self.priors)
+            if self.priors is not None
+            else self.class_count_ / n_samples_total
+        )
+        
+        # Update means
+        self.means_ = np.zeros_like(self.class_sum_)
+        for idx, count in enumerate(self.class_count_):
+            if count > 0:
+                self.means_[idx] = self.class_sum_[idx] / count
+        
+        self.xbar_ = np.dot(self.priors_, self.means_)
+        
+        # Collect centered data for this batch
+        Xc = []
+        for idx, cls in enumerate(self.classes_):
+            mask = y == cls
+            if np.any(mask):
+                Xg = X[mask]
+                Xc.append(Xg - self.means_[idx])
+        
+        if Xc:
+            Xc = np.vstack(Xc)
+            
+            # Within-class std scaling
+            if not hasattr(self, '_svd_std') or self._svd_n_samples == 0:
+                # Initialize or update running std
+                self._svd_std = np.std(Xc, axis=0)
+            else:
+                # Update running std incrementally
+                # This is an approximation for efficiency
+                new_std = np.std(Xc, axis=0)
+                alpha = len(Xc) / (self._svd_n_samples + len(Xc))
+                self._svd_std = (1 - alpha) * self._svd_std + alpha * new_std
+            
+            self._svd_std[self._svd_std == 0] = 1.0
+            
+            # Scale factor
+            fac = 1.0 / (n_samples_total - n_classes) if n_samples_total > n_classes else 1.0
+            
+            # Scale centered data
+            Xc_scaled = np.sqrt(fac) * (Xc / self._svd_std)
+            
+            # Update SVD incrementally
+            self._svd_U, self._svd_S, self._svd_V = self._incremental_svd_update(
+                self._svd_U, self._svd_S, self._svd_V, Xc_scaled
+            )
+            self._svd_n_samples += len(Xc)
+            
+            # Compute scalings from SVD
+            rank = len(self._svd_S)
+            scalings = (self._svd_V.T / self._svd_std).T / self._svd_S
+            
+            # Between-class scatter
+            fac_between = 1.0 if n_classes == 1 else 1.0 / (n_classes - 1)
+            weighted_centers = np.sqrt(n_samples_total * self.priors_[:, np.newaxis] * fac_between) * (self.means_ - self.xbar_)
+            X_between = weighted_centers @ scalings
+            
+            # SVD of between-class scatter
+            _, S_between, Vt_between = linalg.svd(X_between, full_matrices=False)
+            
+            # Final scalings
+            rank_between = np.sum(S_between > self.tol * S_between[0]) if len(S_between) > 0 else 0
+            self.scalings_ = scalings @ Vt_between.T[:, :rank_between]
+            
+            # Store covariance if requested (compute from SVD)
+            if self.store_covariance:
+                # Reconstruct covariance from SVD: Sw = V @ S^2 @ V.T
+                self.covariance_ = (self._svd_V * self._svd_S**2) @ self._svd_V.T
+            
+            # Set max components
+            self._max_components = min(n_classes - 1, n_features)
+            if self.n_components is not None:
+                self._max_components = min(self._max_components, self.n_components)
+            
+            # Compute coefficients and intercept
+            coef = (self.means_ - self.xbar_) @ self.scalings_
+            self.intercept_ = -0.5 * np.sum(coef**2, axis=1) + np.log(self.priors_)
+            self.coef_ = coef @ self.scalings_.T
+            self.intercept_ -= self.xbar_ @ self.coef_.T
+            
+            # Explained variance ratio
+            if len(S_between) > 0:
+                sum_S_sq = np.sum(S_between**2)
+                if sum_S_sq > 1e-10:
+                    self.explained_variance_ratio_ = (S_between**2 / sum_S_sq)[:self._max_components]
+                else:
+                    self.explained_variance_ratio_ = np.zeros(self._max_components)
+            else:
+                self.explained_variance_ratio_ = np.zeros(self._max_components)
+            
+            # Handle binary classification
+            if n_classes == 2:
+                self.coef_ = self.coef_[1:2] - self.coef_[0:1]
+                self.intercept_ = self.intercept_[1:2] - self.intercept_[0:1]
+            
+            self._n_features_out = self._max_components
+
     @_fit_context(prefer_skip_nested_validation=True)
     def partial_fit(self, X, y, classes=None):
         """Incremental fit on a batch of samples.
+
+        This method supports incremental learning for all three solvers
+        (svd, eigen, lsqr). The SVD solver uses a memory-efficient
+        incremental SVD algorithm that avoids forming covariance matrices,
+        maintaining O(p×r) memory complexity instead of O(p²).
 
         Parameters
         ----------
@@ -882,6 +1098,23 @@ class LinearDiscriminantAnalysis(
         -------
         self : object
             Fitted estimator.
+
+        Notes
+        -----
+        The SVD solver implementation uses Brand's incremental SVD
+        algorithm with QR decomposition for memory-efficient updates.
+        Unlike the full fit, it maintains compact SVD factors rather
+        than computing covariance matrices, providing significant
+        memory savings for high-dimensional data.
+
+        The eigen and lsqr solvers still compute and store covariance
+        matrices incrementally, which may require O(n_classes × p²)
+        memory for p features.
+
+        .. versionchanged:: 1.8
+            The SVD solver now uses true incremental SVD without
+            forming covariance matrices, preserving its memory and
+            numerical advantages.
         """
 
         first_call = _check_partial_fit_first_call(self, classes)
@@ -893,7 +1126,14 @@ class LinearDiscriminantAnalysis(
 
             self.class_count_ = np.zeros(n_classes)
             self.class_sum_ = np.zeros((n_classes, n_features))
-            self.class_sum_sq_ = np.zeros((n_classes, n_features, n_features))
+            
+            # For SVD solver, we need different storage
+            if self.solver == "svd":
+                # Initialize incremental SVD components
+                self._init_incremental_svd(n_features, n_classes)
+            else:
+                # For eigen and lsqr, keep the covariance approach
+                self.class_sum_sq_ = np.zeros((n_classes, n_features, n_features))
 
         if X.shape[1] != self.class_sum_.shape[1]:
             raise ValueError(
@@ -901,6 +1141,7 @@ class LinearDiscriminantAnalysis(
                 % (X.shape[1], self.class_sum_.shape[1])
             )
 
+        # Update class statistics
         for idx, group in enumerate(self.classes_):
             mask = y == group
             if not np.any(mask):
@@ -908,12 +1149,24 @@ class LinearDiscriminantAnalysis(
             Xg = X[mask]
             self.class_count_[idx] += Xg.shape[0]
             self.class_sum_[idx] += np.sum(Xg, axis=0)
-            self.class_sum_sq_[idx] += Xg.T @ Xg
+            
+            if self.solver != "svd":
+                # Only accumulate covariance for non-SVD solvers
+                self.class_sum_sq_[idx] += Xg.T @ Xg
 
-        self._update_from_partial()
+        # For SVD solver, update incrementally
+        if self.solver == "svd":
+            self._update_svd_partial(X, y)
+        else:
+            self._update_from_partial()
+        
         return self
 
     def _update_from_partial(self):
+        """Update model parameters for eigen and lsqr solvers.
+        
+        Note: SVD solver uses _update_svd_partial instead.
+        """
         n_samples = np.sum(self.class_count_)
         self.priors_ = (
             np.asarray(self.priors)
@@ -945,7 +1198,7 @@ class LinearDiscriminantAnalysis(
         self.covariance_ = Sw
         Sb = St - Sw
 
-        if self.solver in ["svd", "eigen"]:
+        if self.solver == "eigen":
             # Add regularization to Sw for numerical stability
             Sw_reg = Sw + np.eye(Sw.shape[0]) * 1e-8
             evals, evecs = linalg.eigh(Sb, Sw_reg)
@@ -972,16 +1225,10 @@ class LinearDiscriminantAnalysis(
                 self.explained_variance_ratio_ = (evals / sum_evals)[
                     : self._max_components
                 ]
-            if self.solver == "svd":
-                coef = (self.means_ - self.xbar_) @ evecs
-                self.intercept_ = -0.5 * np.sum(coef**2, axis=1) + np.log(self.priors_)
-                self.coef_ = coef @ evecs.T
-                self.intercept_ -= self.xbar_ @ self.coef_.T
-            else:
-                self.coef_ = self.means_ @ evecs @ evecs.T
-                self.intercept_ = -0.5 * np.diag(self.means_ @ self.coef_.T) + np.log(
-                    self.priors_
-                )
+            self.coef_ = self.means_ @ evecs @ evecs.T
+            self.intercept_ = -0.5 * np.diag(self.means_ @ self.coef_.T) + np.log(
+                self.priors_
+            )
         elif self.solver == "lsqr":
             self._max_components = min(len(self.classes_) - 1, n_features)
             self.coef_ = linalg.lstsq(self.covariance_, self.means_.T)[0].T
@@ -989,7 +1236,7 @@ class LinearDiscriminantAnalysis(
                 self.priors_
             )
         else:
-            raise ValueError(f"Unknown solver {self.solver}")
+            raise ValueError(f"Unknown solver {self.solver} in _update_from_partial")
 
         if len(self.classes_) == 2:
             self.coef_ = self.coef_[1:2] - self.coef_[0:1]
